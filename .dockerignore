@@ -1,0 +1,26 @@
+# Secrets — never bake into the image
+.env
+*.env
+
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# Local virtualenv
+venv/
+.venv/
+
+# Test logs (may contain PHI)
+tests/logs/
+
+# Git
+.git/
+.gitignore
+
+# Terraform state (may contain secrets)
+terraform/
+
+# Docs and tooling
+docs/
+.DS_Store
