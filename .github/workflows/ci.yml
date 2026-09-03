@@ -1,0 +1,35 @@
+name: CI
+
+# Runs on every PR and every push to a non-main branch.
+# Just tests — no build, no deploy.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches-ignore: [main]
+
+jobs:
+  test:
+    name: Run Test Suite
+    runs-on: ubuntu-latest
+
+    env:
+      BESTNOTES_PUBLIC_KEY:  ${{ secrets.BESTNOTES_PUBLIC_KEY }}
+      BESTNOTES_PRIVATE_KEY: ${{ secrets.BESTNOTES_PRIVATE_KEY }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Endpoint tests (75 tests — hits real BestNotes API)
+        run: python tests/test_endpoints.py
+
+      - name: Tool tests (81 tests — hits real BestNotes API)
+        run: python tests/test_tools.py

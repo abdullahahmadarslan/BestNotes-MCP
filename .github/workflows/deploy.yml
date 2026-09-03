@@ -1,0 +1,152 @@
+name: Test → Build → Deploy
+
+# Runs only on pushes to main (i.e. merged PRs).
+on:
+  push:
+    branches: [main]
+
+env:
+  AWS_REGION:      us-east-2
+  ECR_REPOSITORY:  bestnotes-mcp
+
+# Required for GitHub OIDC — lets Actions request a short-lived AWS token
+# without storing long-lived AWS credentials as GitHub secrets.
+permissions:
+  id-token: write   # OIDC token request
+  contents: read    # checkout
+
+jobs:
+  # ── 1. Test ────────────────────────────────────────────────────────────────
+  test:
+    name: Run Test Suite
+    runs-on: ubuntu-latest
+
+    env:
+      BESTNOTES_PUBLIC_KEY:  ${{ secrets.BESTNOTES_PUBLIC_KEY }}
+      BESTNOTES_PRIVATE_KEY: ${{ secrets.BESTNOTES_PRIVATE_KEY }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Endpoint tests
+        run: python tests/test_endpoints.py
+
+      - name: Tool tests
+        run: python tests/test_tools.py
+
+  # ── 2. Build & Push Docker image to ECR ───────────────────────────────────
+  build:
+    name: Build & Push to ECR
+    needs: test
+    runs-on: ubuntu-latest
+
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        id: build
+        env:
+          REGISTRY:   ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG:  ${{ github.sha }}
+        run: |
+          IMAGE=$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+
+          docker build \
+            -t "$IMAGE" \
+            -t "$REGISTRY/$ECR_REPOSITORY:latest" \
+            .
+
+          docker push "$IMAGE"
+          docker push "$REGISTRY/$ECR_REPOSITORY:latest"
+
+          # Pass the full image reference to the deploy job
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+
+  # ── 3. Deploy to EC2 ──────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to EC2
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Authenticate to AWS via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region:     ${{ env.AWS_REGION }}
+
+      - name: Login to ECR (needed to generate the docker login command for EC2)
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: SSH → pull new image → restart container
+        uses: appleboy/ssh-action@v1.0.3
+        env:
+          ECR_REGISTRY:   ${{ steps.login-ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ env.ECR_REPOSITORY }}
+          AWS_REGION:     ${{ env.AWS_REGION }}
+          IMAGE_TAG:      ${{ github.sha }}
+          MCP_SERVER_URL: ${{ secrets.MCP_SERVER_URL }}
+        with:
+          host:     ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key:      ${{ secrets.EC2_SSH_KEY }}
+          # Pass env vars from the Actions runner into the remote shell session
+          envs:     ECR_REGISTRY,ECR_REPOSITORY,AWS_REGION,IMAGE_TAG,MCP_SERVER_URL
+          script: |
+            set -euo pipefail
+
+            FULL_IMAGE="$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+
+            echo "==> Logging into ECR from EC2..."
+            aws ecr get-login-password --region "$AWS_REGION" | \
+              docker login --username AWS --password-stdin "$ECR_REGISTRY"
+
+            echo "==> Pulling $FULL_IMAGE..."
+            docker pull "$FULL_IMAGE"
+
+            echo "==> Stopping old container (ignore error if not running)..."
+            docker stop bestnotes-mcp 2>/dev/null || true
+            docker rm   bestnotes-mcp 2>/dev/null || true
+
+            echo "==> Starting new container..."
+            docker run -d \
+              --name bestnotes-mcp \
+              --restart unless-stopped \
+              -p 8000:8000 \
+              -e MCP_SERVER_URL="$MCP_SERVER_URL" \
+              "$FULL_IMAGE"
+
+            echo "==> Waiting for health check..."
+            sleep 5
+            curl -sf http://localhost:8000/health || {
+              echo "Health check failed — rolling back..."
+              docker stop bestnotes-mcp
+              exit 1
+            }
+
+            echo "==> Pruning old images..."
+            docker image prune -f
+
+            echo "==> Deploy complete. Container is healthy."
