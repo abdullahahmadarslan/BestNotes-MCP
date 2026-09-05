@@ -40,9 +40,12 @@ import tools.staff          # get_staff_list
 import tools.definitions    # get_definitions
 import tools.portal         # get_portal_entries
 
-from tools._mcp import mcp
+from tools._mcp import mcp, oauth_provider
 
-from fastapi import FastAPI
+import os
+import secrets
+from fastapi import FastAPI, Form, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 # Initialise the MCP ASGI sub-app (creates the session_manager lazily)
 mcp_asgi_app = mcp.streamable_http_app()
@@ -65,6 +68,66 @@ app = FastAPI(
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "bestnotes-mcp"}
+
+
+def _login_page(key: str, error: str = "") -> str:
+    error_html = f'<p class="error">{error}</p>' if error else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>BestNotes MCP — Connect</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; background: #f5f5f5; display: flex;
+            justify-content: center; align-items: center; min-height: 100vh; margin: 0; }}
+    .card {{ background: white; padding: 2.5rem; border-radius: 12px;
+             box-shadow: 0 2px 12px rgba(0,0,0,0.1); width: 100%; max-width: 360px; }}
+    h1 {{ font-size: 1.2rem; margin: 0 0 0.4rem; color: #111; }}
+    p {{ color: #666; font-size: 0.9rem; margin: 0 0 1.5rem; }}
+    input {{ width: 100%; padding: 0.65rem 0.8rem; border: 1px solid #ddd;
+             border-radius: 8px; font-size: 0.95rem; box-sizing: border-box; }}
+    button {{ width: 100%; padding: 0.7rem; background: #2563eb; color: white;
+              border: none; border-radius: 8px; font-size: 0.95rem;
+              cursor: pointer; margin-top: 0.8rem; }}
+    button:hover {{ background: #1d4ed8; }}
+    .error {{ color: #dc2626; font-size: 0.85rem; margin: 0.5rem 0 0; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>BestNotes MCP</h1>
+    <p>Enter the access token to connect Claude to BestNotes.</p>
+    <form method="post" action="/oauth/login">
+      <input type="hidden" name="key" value="{key}">
+      <input type="password" name="token" placeholder="Access token" autofocus required>
+      <button type="submit">Connect</button>
+      {error_html}
+    </form>
+  </div>
+</body>
+</html>"""
+
+
+@app.get("/oauth/login", response_class=HTMLResponse)
+def oauth_login_get(key: str):
+    return _login_page(key)
+
+
+@app.post("/oauth/login")
+def oauth_login_post(key: str = Form(...), token: str = Form(...)):
+    expected = os.environ.get("MCP_ACCESS_TOKEN", "")
+    if not expected or not secrets.compare_digest(token, expected):
+        return HTMLResponse(_login_page(key, error="Invalid token. Please try again."), status_code=401)
+
+    if oauth_provider is None:
+        return HTMLResponse("OAuth not enabled on this server.", status_code=500)
+
+    redirect_uri = oauth_provider.complete_pending(key)
+    if redirect_uri is None:
+        return HTMLResponse("Session expired. Please try connecting again.", status_code=400)
+
+    return RedirectResponse(redirect_uri, status_code=302)
 
 
 app.mount("", mcp_asgi_app)

@@ -3,10 +3,13 @@ from mcp.server.fastmcp import FastMCP
 
 _server_url = os.getenv("MCP_SERVER_URL")
 
+oauth_provider = None
+
 if _server_url:
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
     from oauth_provider import SimpleOAuthProvider
 
+    oauth_provider = SimpleOAuthProvider()
     mcp = FastMCP(
         "bestnotes_mcp",
         auth=AuthSettings(
@@ -18,7 +21,7 @@ if _server_url:
             ),
             resource_server_url=_server_url,
         ),
-        auth_server_provider=SimpleOAuthProvider(),
+        auth_server_provider=oauth_provider,
     )
 else:
     mcp = FastMCP("bestnotes_mcp")

@@ -1,3 +1,4 @@
+import os
 import secrets
 import time
 
@@ -13,12 +14,14 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 
 class SimpleOAuthProvider(OAuthAuthorizationServerProvider):
-    """In-memory OAuth provider. Auto-approves all clients for MCP access."""
+    """In-memory OAuth provider. Requires MCP_ACCESS_TOKEN env var to authorize."""
 
     def __init__(self):
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._auth_codes: dict[str, AuthorizationCode] = {}
         self._access_tokens: dict[str, AccessToken] = {}
+        # Holds auth requests waiting for the user to enter the secret token.
+        self._pending: dict[str, tuple[OAuthClientInformationFull, AuthorizationParams]] = {}
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         return self._clients.get(client_id)
@@ -27,6 +30,18 @@ class SimpleOAuthProvider(OAuthAuthorizationServerProvider):
         self._clients[client_info.client_id] = client_info
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
+        # Store the request and redirect the user to our login page instead of auto-approving.
+        key = secrets.token_urlsafe(16)
+        self._pending[key] = (client, params)
+        base_url = os.environ.get("MCP_SERVER_URL", "http://localhost:8000")
+        return f"{base_url}/oauth/login?key={key}"
+
+    def complete_pending(self, key: str) -> str | None:
+        """Issue an auth code for a validated pending request. Returns the redirect URI or None if key is unknown."""
+        entry = self._pending.pop(key, None)
+        if entry is None:
+            return None
+        client, params = entry
         code = secrets.token_urlsafe(32)
         self._auth_codes[code] = AuthorizationCode(
             code=code,
